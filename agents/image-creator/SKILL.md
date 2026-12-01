@@ -178,6 +178,12 @@ backup folder that lives **outside the target project's main repo**, so a stray
 5. Don't burn budget: generate at `--quality high` for finals, but if iterating on a look,
    draft at `low` first.
 
+## Real people and edits
+
+- Images of a specific real person (identity lock, reference order, QA by vision): `references/pessoa-real.md`.
+- Editing an existing image or post art (change only what was asked, text in quotes, photo + text layout,
+  geometry checklist): `references/edicao-arte.md`.
+
 ## Gotchas
 
 - **Aspect ratios**: OpenAI snaps to 1024²/1536×1024/1024×1536; Gemini & Kling honor the exact ratio.

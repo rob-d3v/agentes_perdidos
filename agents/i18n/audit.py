@@ -119,7 +119,8 @@ def load_json(p):
 
 def find_base(src, code, fmt):
     cands = ([f"{code}.json"] if fmt == "json"
-             else [f"messages_{code}.properties", f"{code}.properties"])
+             else [f"messages_{code}.properties", f"messages_{code.replace('-', '_')}.properties",
+                    f"{code}.properties"])
     for c in cands:
         p = os.path.join(src, c)
         if os.path.exists(p):

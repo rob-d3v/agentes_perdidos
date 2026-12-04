@@ -90,7 +90,8 @@ def detect_format(src, override):
     if override and override != "auto":
         return override
     has_props = os.path.exists(os.path.join(src, "messages_en.properties")) or \
-        os.path.exists(os.path.join(src, "messages_pt-BR.properties"))
+        os.path.exists(os.path.join(src, "messages_pt-BR.properties")) or \
+        os.path.exists(os.path.join(src, "messages_pt_BR.properties"))
     has_json = os.path.exists(os.path.join(src, "en.json")) or \
         os.path.exists(os.path.join(src, "pt-BR.json"))
     if has_json and not has_props:
@@ -176,7 +177,11 @@ def main():
         append_missing_json(os.path.join(a.src, "pt-BR.json"), uniq, "pt-BR")
     else:
         append_missing(os.path.join(a.src, "messages_en.properties"), uniq, "en")
-        append_missing(os.path.join(a.src, "messages_pt-BR.properties"), uniq, "pt-BR")
+        # Java/Spring bundles use messages_pt_BR; custom frontends keep messages_pt-BR.
+        pt = os.path.join(a.src, "messages_pt_BR.properties")
+        if not os.path.exists(pt):
+            pt = os.path.join(a.src, "messages_pt-BR.properties")
+        append_missing(pt, uniq, "pt-BR")
 
 
 if __name__ == "__main__":

@@ -26,6 +26,8 @@ Open a session in any project, point the agent at [`SKILL.md`](SKILL.md), and sa
 
 No API key required (uses Google's free `gtx` endpoint). Auto-detects `.properties`
 (Java/custom-React) vs i18next `.json` from the base file and emits the same format.
+Java/Spring bundles get `messages_pt_BR` names and MessageFormat-safe apostrophes (`''` when the
+value has `{0}`); frontend files keep `pt-BR` naming. See `SKILL.md` › translate.py.
 
 ## Why pt + en by AI
 

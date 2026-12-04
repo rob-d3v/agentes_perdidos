@@ -466,6 +466,14 @@ uv run agents/i18n/translate.py --src <dir> --all --no-cache
 - Skips keys that already have a value in a target (so it only does new work).
 - `langs.json` (192 codes + native names, gtx-compatible) is the registry; subset with
   `--langs`. Add a language = add a row there (or it's already covered).
+- **Java/Spring `.properties`** (auto-detected: `src/main/resources`, nearest `pom.xml`/`build.gradle`,
+  or existing `messages_xx_YY` files; force with `--naming java|hyphen`): files are written
+  `messages_pt_BR` (ResourceBundle never matches hyphens; old hyphen files are renamed). Script
+  subtags (`ms-Arab`, `pa-Arab`) are skipped, or mapped to the bare language (`mni-Mtei` → `mni`),
+  with a `WARN`. Values with `{0}` args get lone `'` doubled to `''` (MessageFormat); others keep a
+  single `'` unless the project sets `alwaysUseMessageFormat` (auto-scanned, or
+  `--always-use-message-format true|false`). Custom-frontend `.properties` and JSON keep
+  hyphenated names and untouched apostrophes. Tests: `python3 -m unittest discover -s agents/i18n/tests`.
 - Quality caveat: gtx is machine translation — great for reach, not nuance. en/pt-BR are
   AI-authored precisely because the two primary audiences deserve real quality.
 

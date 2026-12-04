@@ -62,7 +62,8 @@ def fname(code, fmt):
 
 def find(src, code, fmt):
     for c in ([f"{code}.json"] if fmt == "json"
-              else [f"messages_{code}.properties", f"{code}.properties"]):
+              else [f"messages_{code}.properties", f"messages_{code.replace('-', '_')}.properties",
+                    f"{code}.properties"]):
         p = os.path.join(src, c)
         if os.path.exists(p):
             return p

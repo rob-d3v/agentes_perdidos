@@ -472,9 +472,18 @@ def cleanup_local(cfg: dict, keep: int | None = None, only_b2_ok: bool = False) 
                    if os.path.isdir(os.path.join(bd, d)) and d.replace("_", "").isdigit()],
                   reverse=True)
     removed = 0
+    # Newest set that fully landed in B2. An older set without .b2_ok (a night whose
+    # upload failed) is superseded by it, so it may go once it is a few days old —
+    # otherwise one bad night stays on disk forever (Oracle, 7.7 GB from 29/11).
+    marked = [d for d in dirs if os.path.exists(os.path.join(bd, d, ".b2_ok"))]
+    newest_ok = marked[0] if marked else None
+    stale_before = (datetime.now() - timedelta(days=3)).strftime("%Y%m%d")
     for d in dirs[keep:]:
         if only_b2_ok and not os.path.exists(os.path.join(bd, d, ".b2_ok")):
-            continue  # not proven in B2 yet — it may be the only copy
+            superseded = newest_ok is not None and d < newest_ok and d[:8] < stale_before
+            if not superseded:
+                continue  # not proven in B2 yet — it may be the only copy
+            log(f"local backup {d} never fully reached B2; superseded by {newest_ok}")
         try:
             shutil.rmtree(os.path.join(bd, d)); removed += 1
             log(f"pruned local backup {d}")

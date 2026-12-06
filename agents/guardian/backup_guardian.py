@@ -51,6 +51,12 @@ def load_config() -> dict:
     cfg.setdefault("weekly_copy_max_bytes", 512 * 1024 * 1024)
     # Lifecycle safety net: how long a superseded (noncurrent) version may survive.
     cfg.setdefault("b2_noncurrent_days", 7)
+    # Regenerable volumes (build/package caches): never backed up, and their old B2
+    # copies are dropped entirely (see b2_prune_gone).
+    cfg.setdefault("cache_patterns", [r"^buildx_buildkit_", r"cache$", r"maven-cache", r"hfcache"])
+    # A volume no longer backed up keeps only its newest B2 copy once its last copy is
+    # older than this — before, removed volumes kept all daily+weekly copies forever.
+    cfg.setdefault("gone_keep_days", 14)
     if not cfg.get("host_label"):
         sys.exit("config.host_label is required (e.g. 'coolify' / 'oracle')")
     b2 = cfg.get("b2", {})
@@ -182,6 +188,66 @@ def b2_prune(s3, bucket: str, prefix: str, keep: int) -> int:
     return pruned_keys
 
 
+def b2_prune_gone(s3, bucket: str, host: str, backed_up: list[str], cfg: dict,
+                  dry: bool = False) -> int:
+    """Trim B2 copies of volumes that are no longer backed up (removed, or now excluded).
+
+    b2_prune only runs for volumes that get a new snapshot, so a deleted volume kept all
+    its daily+weekly copies forever (55.9 GB on 06/12/2026). Rules, per gone volume:
+    - cache volume (cache_patterns): every copy goes;
+    - otherwise, once its newest copy is older than gone_keep_days: only that newest copy stays.
+    Only `<vol>/daily/` and `<vol>/weekly/` keys are touched (never manifests or archive/).
+    Returns bytes freed (or that would be freed, with dry=True).
+    """
+    cache = [re.compile(p, re.IGNORECASE) for p in cfg["cache_patterns"]]
+    root = f"guardian/{host}/"
+    by_key = _list_versions(s3, bucket, root)
+    vols: dict[str, dict[str, list[dict]]] = {}
+    for key, vers in by_key.items():
+        parts = key[len(root):].split("/")
+        if len(parts) != 3 or parts[1] not in ("daily", "weekly"):
+            continue
+        vols.setdefault(parts[0], {})[key] = vers
+    cutoff = (datetime.now() - timedelta(days=int(cfg["gone_keep_days"]))).strftime("%Y%m%d")
+    keep_set = set(backed_up)
+    doomed: list[dict] = []
+    freed = 0
+    for vol, keys in sorted(vols.items()):
+        if vol in keep_set:
+            continue
+        live = sorted((k for k, vs in keys.items() if any(not v["marker"] for v in vs)),
+                      key=lambda k: k.rsplit("/", 1)[-1], reverse=True)
+        is_cache = any(p.search(vol) for p in cache)
+        newest = live[0].rsplit("/", 1)[-1][:8] if live else ""
+        if is_cache:
+            survivor = None
+        elif newest and newest < cutoff:
+            survivor = live[0]
+        else:
+            continue          # recently gone (or only markers left): leave it for now
+        vol_doomed, vol_bytes = [], 0
+        for key, vers in keys.items():
+            keeper = None
+            if key == survivor:
+                keeper = next((v for v in vers if v["IsLatest"] and not v["marker"]), None) \
+                    or max((v for v in vers if not v["marker"]), key=_version_ts)
+            for v in vers:
+                if v is keeper:
+                    continue
+                vol_doomed.append({"Key": key, "VersionId": v["VersionId"]})
+                vol_bytes += v["Size"]
+        if not vol_doomed:
+            continue
+        log(f"  gone volume {vol}: {'cache, all copies' if is_cache else 'keep ' + survivor.rsplit('/', 2)[-2] + '/' + survivor.rsplit('/', 1)[-1]}"
+            f" -> drop {len(vol_doomed)} object version(s), {human(vol_bytes)}{' (dry run)' if dry else ''}")
+        doomed += vol_doomed
+        freed += vol_bytes
+    if doomed and not dry:
+        _delete_versions(s3, bucket, doomed)
+    log(f"gone volumes: {human(freed)} {'would be ' if dry else ''}freed")
+    return freed
+
+
 def b2_dedupe_versions(s3, bucket: str, prefix: str) -> int:
     """Keep only the current (IsLatest) version of every key under prefix; hard-delete
     the rest, delete markers included. Cheap insurance against duplicate versions of the
@@ -275,7 +341,7 @@ def list_volumes() -> list[str]:
 
 
 def select_volumes(cfg: dict) -> list[str]:
-    pats = [re.compile(p, re.IGNORECASE) for p in cfg["exclude_patterns"]]
+    pats = [re.compile(p, re.IGNORECASE) for p in cfg["exclude_patterns"] + cfg["cache_patterns"]]
     keep = []
     for v in list_volumes():
         if any(p.search(v) for p in pats):
@@ -456,6 +522,13 @@ def run_backup(cfg: dict) -> int:
 
     if s3 and ok_count and b2_ok == ok_count:
         open(os.path.join(folder, ".b2_ok"), "w").close()
+    # Only after a fully successful night, so a docker hiccup listing volumes can never
+    # make live volumes look "gone".
+    if s3 and status == "success" and vols:
+        try:
+            b2_prune_gone(s3, cfg["b2"]["bucket"], host, vols, cfg)
+        except Exception as e:
+            log(f"gone-volume prune FAIL (ignored): {e}")
     # local_keep 0 = "only in B2": never drop a set that did not fully land there.
     cleanup_local(cfg, only_b2_ok=int(cfg["local_keep"]) == 0)
     report = format_report(cfg, info, s3 is not None)
@@ -572,6 +645,13 @@ def main():
     if arg == "list":  cmd_list(cfg);  return
     if arg == "check": cmd_check(cfg); return
     if arg == "stats": cmd_stats(cfg); return
+    if arg == "prune-gone":   # manual: `prune-gone` (dry run) / `prune-gone --apply`
+        vols = select_volumes(cfg)
+        if not vols:
+            sys.exit("no volumes listed — refusing to treat everything as gone")
+        b2_prune_gone(b2_client(cfg["b2"]), cfg["b2"]["bucket"], cfg["host_label"], vols, cfg,
+                      dry="--apply" not in sys.argv)
+        return
     if arg == "run":   sys.exit(run_backup(cfg))
     sys.exit(f"unknown command: {arg}")
 

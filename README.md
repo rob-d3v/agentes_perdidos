@@ -1,15 +1,40 @@
 # agentes_perdidos
 
-A public collection of **AI agents** built to handle real tasks I (and anyone with repo
-access) keep needing. Each agent is a self-contained folder with a `SKILL.md` (the brain —
-what it does and how it decides) plus any code it needs to run.
+**25 self-contained AI agents for real chores: backup, Stripe, auth, captcha, i18n, security review, disk and VPS health, SEO for AI answer engines.**
+Each one is a folder with a `SKILL.md` (how it thinks and decides) plus the code it runs. Open Claude Code, Codex or OpenCode in **any** project, point it at a `SKILL.md`, give it a task.
 
-You drive an agent by opening an LLM coding session (Claude Code, Codex, OpenCode, etc.)
-**in any project**, pointing it at an agent's `SKILL.md`, and giving it a task. The agent
-reads its instructions and executes.
+These are the agents I use every day to run a fleet of production apps on my own servers, mostly alone.
+Built by [Robson Pereira](https://diatech.solutions/robson-pereira/) · [DIA TECH](https://diatech.solutions), Goiânia, Brazil.
 
-> Anyone with access can use these, no problem. All the rules and markdown for each agent
-> live in its folder.
+## Start in 2 minutes
+
+```bash
+git clone https://github.com/rob-d3v/agentes_perdidos
+cd your-project && claude   # or codex / opencode
+```
+
+Then tell your agent:
+
+> Read `../agentes_perdidos/agents/security-reviewer/SKILL.md` and review this repo.
+
+No install step for most agents: Python ones run with [`uv`](https://docs.astral.sh/uv/) and declare their own dependencies (PEP 723).
+
+## Pick by job
+
+| You want to… | Agent |
+|---|---|
+| Sell online and prove checkout works | `stripe`, `navigator` |
+| Add Google/Facebook login or a captcha the right way | `social-auth`, `captcha` |
+| Find security bugs before someone else does | `security-reviewer` |
+| Translate the whole app | `i18n` |
+| Get cited by ChatGPT, Claude, Perplexity | `ai-visibility` |
+| Make a launched-but-empty product look alive **without faking it** | `habitar` |
+| Back up a VPS and restore it on a new machine | `guardian` |
+| Find what is eating the disk or the RAM | `disk-audit`, `vps-disk-doctor`, `dokploy-doctor`, `machine-load` |
+| Clean up branches and worktrees AI sessions leave behind | `branch-consolidator`, `worktree-janitor` |
+| Understand and refactor a messy codebase | `architecture-auditor`, `clean-refactorer`, `performance-engineer` |
+| Generate images/videos, move assets to a CDN | `image-creator`, `bucket`, `cloudflare` |
+| Give a project a memory that survives sessions | `second-brain` |
 
 ## Agents
 
@@ -38,6 +63,8 @@ reads its instructions and executes.
 | **disk-audit** | Finds what is actually eating a Windows disk and says what can be deleted safely. Junction-aware, long-path-aware scanner (never follows a reparse point — the reason naive Windows walkers loop forever under `AppData`) ranks the biggest directories and classifies every finding into a risk tier: **SAFE** (regenerable — `node_modules`, build caches, npm/pip/uv/cargo/gradle caches), **REVIEW** (build output, virtualenvs, bloated `.git` → `git gc`, WSL/Docker `.vhdx` → compact-never-delete, Windows update/temp junk, huge loose files, exact duplicates found by size-group-then-hash) and **NEVER** (`pagefile.sys`, `WinSxS`, user data — reported for size only, structurally undeletable). Reporting is **read-only**; removal is a separate armed command that accepts only SAFE findings from a report you already read, re-verifies every path, demands a typed confirmation and logs each deletion. Stdlib-only, no credentials. | [`agents/disk-audit/`](agents/disk-audit/) |
 | **vps-disk-doctor** | Finds what is filling a Linux VPS running Docker (Coolify, Dokploy, plain compose) over one read-only SSH call: build cache, unused/dangling images, orphan volumes (mounted by no container), unbounded container logs, local backup sets kept on the disk they back up, journal/apt, deleted-but-open files, swap. Every finding carries SAFE / REVIEW / NEVER and the fix that stops it coming back; correlates the alert time with cron jobs. `clean` is SAFE-whitelist only, dry run unless `--armed --confirm <hostname>`. stdlib, no secrets stored. | [`agents/vps-disk-doctor/`](agents/vps-disk-doctor/) |
 | **dokploy-doctor** | Full read-only health check of a Dokploy / Docker Swarm VPS (ARM or x86): disk (reuses vps-disk-doctor), RAM/swap/PSI, OOM kills, restarting or unhealthy containers, Swarm service replicas, Traefik cert expiry and ACME errors, dead `/etc/cron.d` jobs on hosts with no cron daemon, systemd timers, pending reboot, and Oracle Cloud Always Free risks (idle-instance reclamation, boot-volume ceiling). Auto `sudo -n` for non-root users. Same armed SAFE-only `clean`. | [`agents/dokploy-doctor/`](agents/dokploy-doctor/) |
+| **machine-load** | Answers "why is this PC slow or out of RAM right now?". Groups every process into families (AI tooling, browser, editor, containers) and flags accumulation, like many idle agent processes, with the memory number attached. | [`agents/machine-load/`](agents/machine-load/) |
+| **worktree-janitor** | Finds and safely removes the git worktrees long AI sessions leave behind: green (merged and clean, safe to delete), yellow (stale registration), red (unmerged work, never touched). | [`agents/worktree-janitor/`](agents/worktree-janitor/) |
 
 ## How to use an agent
 

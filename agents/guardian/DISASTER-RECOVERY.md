@@ -49,5 +49,11 @@ Then trigger one backup to confirm the cycle: `guardian-backup run`.
 ## Notes
 - Redis is intentionally NOT backed up (cache). Apps rebuild it.
 - Postgres volumes are filesystem snapshots; on rare corruption, prefer the previous daily/weekly
-  (`--when daily:YYYYMMDD`).
+  (`--when daily:YYYYMMDD`), or the logical dump if the host has `pg_dump` on:
+  `guardian-restore get --host H --volume _pgdump_<name> --dest d.sql.gz`, then
+  `gunzip -c d.sql.gz | docker exec -i <pg-container> psql -U postgres`.
+- Host directories backed up via `include_paths` come back with
+  `guardian-restore get --host H --volume _path_<slug> --dest p.tar.gz` + `tar xzf p.tar.gz -C <dir>`.
+- Don't wait for a dead VPS to learn a copy is broken: `guardian-restore verify --host H`
+  reads the newest copy of every entry end to end and exits non-zero on failure.
 - Keys are namespaced `guardian/<host>/…` so one bucket safely holds every VPS.

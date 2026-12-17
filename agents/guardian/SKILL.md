@@ -33,6 +33,19 @@ matching `redis` — caches are ephemeral). Everything else is captured: app upl
 postgres/pg volume, **and the PaaS control-plane** (`coolify-db`, `dokploy-postgres`) so a VPS
 can be rebuilt end-to-end.
 
+Two opt-in extras, both off by default:
+
+- `"pg_dump": true` → a **logical** `pg_dumpall` of every running Postgres container
+  (images matching `pg_image_pattern`; skip some with `pg_dump_exclude` regexes). Runs through
+  `docker exec` on the local socket, so no DB password is needed or logged. Stored as
+  `guardian/<host>/_pgdump_<compose project_service>/daily/<YYYYMMDD>.sql.gz`. Only counted
+  when `pg_dumpall` exits 0 **and** its own completion trailer is in the file.
+- `"include_paths": ["/opt/backups/app", …]` → host directories that are not docker volumes
+  (bind mounts, dumps written by a host timer). Stored as `_path_<slug>` `.tar.gz`. Without this,
+  anything outside a volume never leaves the machine.
+
+Both follow the same daily/weekly retention and appear in `LATEST.json`.
+
 ## Retention
 
 - **Local**: newest `local_keep` backup folders (default **1**) under `backup_dir`.
@@ -52,7 +65,13 @@ guardian-backup stats     # local + B2 inventory
 guardian-restore list                          # hosts/volumes/dates in B2
 guardian-restore restore --host coolify --all  # rebuild every volume from latest
 guardian-restore restore --host coolify --volume foo_pg-data --when weekly:20260621 --force
+guardian-restore verify --host coolify         # restore drill: newest copy of every entry opens?
+guardian-restore verify --host coolify --max-gb 2   # same, skipping copies above 2 GB
 ```
+
+`verify` downloads to a temp dir and reads every archive end to end (tar listing, gzip stream,
+`pg_dumpall` trailer); it never touches docker volumes, so it is safe on the live server, e.g.
+from a weekly timer. It exits non-zero on any failure.
 
 ## Install on a VPS
 
@@ -68,7 +87,11 @@ Each VPS needs a **unique** `GUARDIAN_HOST_LABEL` (keys are namespaced by it in 
 ## Gotchas
 
 - Postgres volumes are tarred live (crash-consistent snapshot). Fine for restore in practice; for a
-  guaranteed-clean dump, add a `pg_dump` pre-step per app.
+  guaranteed-clean copy turn on `pg_dump` (above). Restore a dump with
+  `guardian-restore get --host H --volume _pgdump_<name> --dest d.sql.gz` then
+  `gunzip -c d.sql.gz | docker exec -i <pg-container> psql -U postgres`.
+- `restore --all` restores docker volumes only; `_pgdump_*` / `_path_*` entries are fetched with
+  `get` and applied by hand.
 - Dokploy volume names carry a random `compose-<rand>_` prefix that changes on redeploy → the B2
   key path changes and the old one ages out. Restore always uses the current `LATEST.json`.
 - `--force` on restore **wipes** the target volume before extracting. Without it, existing volumes

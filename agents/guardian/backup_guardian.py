@@ -9,7 +9,17 @@ Self-contained: only needs python3 + boto3 + docker. Config lives in
 /etc/guardian/config.json (see config.example.json). No repo / uv dependency, so it
 survives on a bare VPS via cron.
 
-Companion: restore_guardian.py rebuilds volumes from B2 on a fresh machine (DR).
+Optional extras (off by default, see config.example.json):
+  - pg_dump: true      -> also a LOGICAL dump (pg_dumpall) of every running Postgres
+                          container. The volume tar is taken live, so it is only
+                          crash-consistent; the dump is the guaranteed-clean copy.
+  - include_paths: [...] -> host directories (bind mounts, /opt/backups...) that are not
+                          docker volumes and would otherwise never leave the machine.
+Both land next to the volumes as `_pgdump_<name>` / `_path_<name>` (a leading "_" cannot
+clash with a docker volume name) and follow the same daily/weekly retention.
+
+Companion: restore_guardian.py rebuilds volumes from B2 on a fresh machine (DR) and
+`verify`s that the newest copies really open (restore drill without touching volumes).
 
   backup_guardian.py            # run a backup (what cron calls)
   backup_guardian.py test       # send a WhatsApp test message
@@ -57,6 +67,14 @@ def load_config() -> dict:
     # A volume no longer backed up keeps only its newest B2 copy once its last copy is
     # older than this — before, removed volumes kept all daily+weekly copies forever.
     cfg.setdefault("gone_keep_days", 14)
+    # Host directories (not docker volumes) to tar like a volume. Absolute paths only.
+    cfg.setdefault("include_paths", [])
+    # Logical Postgres dumps (pg_dumpall through `docker exec`, local socket, no password
+    # needed in the official image). Off until the operator turns it on per host.
+    cfg.setdefault("pg_dump", False)
+    cfg.setdefault("pg_image_pattern", r"(^|/)(postgres|postgis|pgvector|timescaledb)[^/]*(:|$)")
+    cfg.setdefault("pg_dump_exclude", [])
+    cfg.setdefault("pg_dump_timeout", 1800)
     if not cfg.get("host_label"):
         sys.exit("config.host_label is required (e.g. 'coolify' / 'oracle')")
     b2 = cfg.get("b2", {})
@@ -357,9 +375,11 @@ def human(nbytes: int) -> str:
     return f"{nbytes}B"
 
 
-def tar_volume(volume: str, dest_dir: str, timeout: int, excludes: list[str] | None = None) -> tuple[bool, str, int]:
-    """tar.gz a docker volume into dest_dir via a throwaway alpine container."""
-    safe = volume.replace("/", "_").replace("\\", "_")
+def tar_volume(volume: str, dest_dir: str, timeout: int, excludes: list[str] | None = None,
+               name: str | None = None) -> tuple[bool, str, int]:
+    """tar.gz a docker volume (or, with `name`, an absolute host path) into dest_dir via a
+    throwaway alpine container. Docker mounts both the same way with `-v src:/data:ro`."""
+    safe = (name or volume).replace("/", "_").replace("\\", "_")
     out_file = os.path.join(dest_dir, f"{safe}.tar.gz")
     cmd = ["docker", "run", "--rm",
            "-v", f"{volume}:/data:ro",
@@ -371,6 +391,112 @@ def tar_volume(volume: str, dest_dir: str, timeout: int, excludes: list[str] | N
         return True, out_file, os.path.getsize(out_file)
     log(f"  tar FAIL {volume}: {r.stderr.strip()[:200]}")
     return False, out_file, 0
+
+
+def slug(text: str) -> str:
+    return re.sub(r"[^A-Za-z0-9_.-]+", "-", text).strip("-") or "root"
+
+
+def path_items(cfg: dict) -> list[tuple[str, str]]:
+    """(entry name, absolute host path) for every existing include_paths entry."""
+    out = []
+    for p in cfg["include_paths"]:
+        if not os.path.isabs(p):
+            log(f"include_paths: skipping relative path {p!r}")
+            continue
+        if not os.path.isdir(p):
+            log(f"include_paths: {p} does not exist, skipped")
+            continue
+        out.append((f"_path_{slug(p)}", p))
+    return out
+
+
+def pg_containers(cfg: dict) -> list[tuple[str, str]]:
+    """(entry name, container id) for every RUNNING Postgres container.
+
+    The name comes from the compose labels (project + service) when present, because
+    container names carry a random suffix on both PaaS and would change every deploy."""
+    if not cfg.get("pg_dump"):
+        return []
+    r = subprocess.run(["docker", "ps", "--format",
+                        '{{.ID}}\t{{.Image}}\t{{.Names}}\t'
+                        '{{.Label "com.docker.compose.project"}}\t'
+                        '{{.Label "com.docker.compose.service"}}\t'
+                        '{{.Label "com.docker.swarm.service.name"}}'],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        log(f"pg_dump: docker ps failed: {r.stderr.strip()[:200]}")
+        return []
+    img = re.compile(cfg["pg_image_pattern"], re.IGNORECASE)
+    skip = [re.compile(p, re.IGNORECASE) for p in cfg["pg_dump_exclude"]]
+    out, seen = [], set()
+    for line in r.stdout.splitlines():
+        cid, image, cname, project, service, swarm = (line.split("\t") + [""] * 6)[:6]
+        if not img.search(image):
+            continue
+        base = f"{project}_{service}" if project and service else (swarm or cname)
+        name = f"_pgdump_{slug(base)}"
+        if any(p.search(base) or p.search(cname) for p in skip) or name in seen:
+            continue
+        seen.add(name)
+        out.append((name, cid))
+    return sorted(out)
+
+
+PG_TRAILER = b"PostgreSQL database cluster dump complete"
+
+
+def dump_postgres(cid: str, name: str, dest_dir: str, timeout: int) -> tuple[bool, str, int]:
+    """pg_dumpall of one container, gzip-streamed to dest_dir/<name>.sql.gz.
+
+    Runs as the image's superuser over the local socket (trusted in the official image),
+    so no password is read, passed or logged. A dump only counts when pg_dumpall exits 0
+    AND its own completion trailer is present: a dump cut short is worse than none."""
+    import gzip
+    out_file = os.path.join(dest_dir, f"{name}.sql.gz")
+    cmd = ["docker", "exec", cid, "sh", "-c",
+           'exec pg_dumpall -U "${POSTGRES_USER:-postgres}" --clean --if-exists']
+    tail = b""
+    try:
+        with gzip.open(out_file, "wb", compresslevel=6) as gz:
+            import threading
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            # stdout.read() blocks, so a hung server is killed from a timer, not a loop check.
+            watchdog = threading.Timer(timeout, proc.kill)
+            watchdog.start()
+            try:
+                while True:
+                    chunk = proc.stdout.read(1 << 20)
+                    if not chunk:
+                        break
+                    gz.write(chunk)
+                    tail = (tail + chunk)[-4096:]
+                err = proc.stderr.read().decode(errors="replace")
+                rc = proc.wait()
+            finally:
+                watchdog.cancel()
+    except Exception as e:
+        log(f"  pg_dump FAIL {name}: {type(e).__name__}: {e}")
+        return False, out_file, 0
+    if rc != 0 or PG_TRAILER not in tail:
+        log(f"  pg_dump FAIL {name}: rc={rc} trailer={'yes' if PG_TRAILER in tail else 'no'} {err.strip()[:200]}")
+        return False, out_file, 0
+    return True, out_file, os.path.getsize(out_file)
+
+
+def backup_jobs(cfg: dict) -> list[tuple[str, str, object]]:
+    """Everything one run backs up: (entry name, file extension, producer(folder))."""
+    jobs = []
+    for v in select_volumes(cfg):
+        jobs.append((v, "tar.gz", lambda folder, v=v:
+                     tar_volume(v, folder, cfg["tar_timeout"], cfg["tar_excludes"])))
+    for name, path in path_items(cfg):
+        jobs.append((name, "tar.gz", lambda folder, path=path, name=name:
+                     tar_volume(path, folder, cfg["tar_timeout"], cfg["tar_excludes"], name=name)))
+    for name, cid in pg_containers(cfg):
+        jobs.append((name, "sql.gz", lambda folder, cid=cid, name=name:
+                     dump_postgres(cid, name, folder, int(cfg["pg_dump_timeout"]))))
+    return jobs
 
 
 # ------------------------------------------------------------------------ whatsapp
@@ -433,8 +559,9 @@ def run_backup(cfg: dict) -> int:
     os.makedirs(folder, exist_ok=True)
     log(f"=== GUARDIAN BACKUP {host} {ts} (weekly={is_weekly}) ===")
 
-    vols = select_volumes(cfg)
-    log(f"{len(vols)} volumes selected: {', '.join(vols)}")
+    jobs = backup_jobs(cfg)
+    vols = [name for name, _, _ in jobs]
+    log(f"{len(vols)} entries selected: {', '.join(vols)}")
 
     # B2 client (optional — local backup still proceeds if B2 down)
     s3 = None
@@ -451,14 +578,14 @@ def run_backup(cfg: dict) -> int:
 
     items, manifest = {}, {}
     start = time.time()
-    for v in vols:
+    for v, ext, produce in jobs:
         log(f"backing up {v} ...")
-        ok, path, size = tar_volume(v, folder, cfg["tar_timeout"], cfg["tar_excludes"])
+        ok, path, size = produce(folder)
         rec = {"status": "OK" if ok else "FAIL", "size": human(size), "bytes": size}
         b2_status = "skip"
         if ok and s3:
             bucket = cfg["b2"]["bucket"]
-            daily_key = f"guardian/{host}/{v}/daily/{date_tag}.tar.gz"
+            daily_key = f"guardian/{host}/{v}/daily/{date_tag}.{ext}"
             try:
                 b2_upload(s3, bucket, daily_key, path)
                 b2_prune(s3, bucket, f"guardian/{host}/{v}/daily/", cfg["b2_daily_keep"])
@@ -470,7 +597,7 @@ def run_backup(cfg: dict) -> int:
             # The weekly snapshot is a separate failure domain: a daily that landed is a
             # usable backup, so a weekly hiccup must not mark the whole volume B2-FAIL.
             if b2_status == "daily" and is_weekly:
-                weekly_key = f"guardian/{host}/{v}/weekly/{date_tag}.tar.gz"
+                weekly_key = f"guardian/{host}/{v}/weekly/{date_tag}.{ext}"
                 try:
                     how = b2_weekly_snapshot(s3, bucket, daily_key, weekly_key, path, size,
                                              int(cfg["weekly_copy_max_bytes"]))
@@ -598,6 +725,12 @@ def cmd_list(cfg):
           f"re-upload above it   lifecycle: noncurrent {cfg['b2_noncurrent_days']}d")
     print(f"\nvolumes to back up ({len(vols)}):")
     for v in vols: print(f"  - {v}")
+    paths = path_items(cfg)
+    print(f"\nhost paths (include_paths, {len(paths)}):")
+    for name, p in paths: print(f"  - {name}  <- {p}")
+    pgs = pg_containers(cfg)
+    print(f"\npostgres logical dumps (pg_dump={'on' if cfg['pg_dump'] else 'off'}, {len(pgs)}):")
+    for name, cid in pgs: print(f"  - {name}  <- container {cid}")
     print()
 
 
@@ -646,7 +779,7 @@ def main():
     if arg == "check": cmd_check(cfg); return
     if arg == "stats": cmd_stats(cfg); return
     if arg == "prune-gone":   # manual: `prune-gone` (dry run) / `prune-gone --apply`
-        vols = select_volumes(cfg)
+        vols = [name for name, _, _ in backup_jobs(cfg)]
         if not vols:
             sys.exit("no volumes listed — refusing to treat everything as gone")
         b2_prune_gone(b2_client(cfg["b2"]), cfg["b2"]["bucket"], cfg["host_label"], vols, cfg,

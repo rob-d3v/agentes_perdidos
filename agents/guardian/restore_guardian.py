@@ -15,9 +15,20 @@ Typical DR flow on a NEW VPS:
   guardian-restore show --host H [--when latest|daily:YYYYMMDD|weekly:YYYYMMDD]
   guardian-restore restore --host H (--all | --volume NAME ...) [--when ...] [--force] [--dry-run]
   guardian-restore get --host H --volume NAME --dest file.tar.gz [--when ...]
+  guardian-restore verify --host H [--volume NAME ...] [--max-gb N]
+
+Entries whose name starts with "_" are not docker volumes: `_pgdump_<name>` is a
+pg_dumpall (.sql.gz, restore with `gunzip -c F | docker exec -i <pg> psql -U postgres`)
+and `_path_<name>` a host directory (.tar.gz, extract with `tar xzf F -C <dir>`). Use `get`
+for those; `restore --all` skips them on purpose.
+
+`verify` is the restore drill: it downloads the newest copy of every entry to a temp
+dir, proves the archive opens end to end (tar listing / gzip stream + pg_dumpall trailer)
+and exits non-zero if any fails. It never touches docker volumes, so it is safe to run on
+the live server from a timer.
 """
 from __future__ import annotations
-import argparse, json, os, subprocess, sys, tempfile
+import argparse, gzip, json, os, subprocess, sys, tarfile, tempfile
 
 DEFAULT_CONFIG = os.environ.get("GUARDIAN_CONFIG", "/etc/guardian/config.json")
 
@@ -78,11 +89,22 @@ def resolve_key(s3, bucket: str, host: str, volume: str, when: str) -> str:
     kind, _, date = when.partition(":")
     if kind not in ("daily", "weekly") or not date:
         sys.exit("--when must be latest | daily:YYYYMMDD | weekly:YYYYMMDD")
-    return f"guardian/{host}/{volume}/{kind}/{date}.tar.gz"
+    return f"guardian/{host}/{volume}/{kind}/{date}.{ext_for(volume)}"
+
+
+def ext_for(name: str) -> str:
+    return "sql.gz" if name.startswith("_pgdump_") else "tar.gz"
+
+
+def strip_ext(fname: str) -> str:
+    for e in (".tar.gz", ".sql.gz"):
+        if fname.endswith(e): return fname[: -len(e)]
+    return fname
 
 
 def manifest_volumes(s3, bucket: str, host: str) -> list[str]:
-    return sorted(latest_manifest(s3, bucket, host)["volumes"].keys())
+    """Docker volumes only: `_pgdump_*` / `_path_*` entries are not volumes."""
+    return sorted(v for v in latest_manifest(s3, bucket, host)["volumes"] if not v.startswith("_"))
 
 
 def cmd_list(s3, bucket, args):
@@ -101,7 +123,7 @@ def cmd_list(s3, bucket, args):
                 parts = o["Key"].split("/")
                 if len(parts) >= 5 and parts[3] in ("daily", "weekly"):
                     vols.setdefault(parts[2], {"daily": [], "weekly": []})
-                    vols[parts[2]][parts[3]].append((parts[4].replace(".tar.gz", ""), o["Size"]))
+                    vols[parts[2]][parts[3]].append((strip_ext(parts[4]), o["Size"]))
         for v in sorted(vols):
             d = ",".join(x[0] for x in sorted(vols[v]["daily"]))
             w = ",".join(x[0] for x in sorted(vols[v]["weekly"]))
@@ -163,6 +185,66 @@ def cmd_restore(s3, bucket, args):
     print("Next: (re)start the PaaS so it picks up the restored control-plane volume, then redeploy apps.")
 
 
+PG_TRAILER = b"PostgreSQL database cluster dump complete"
+
+
+def check_file(path: str, key: str) -> tuple[bool, str]:
+    """Read the whole archive once. A truncated or corrupt copy fails here, not on DR day."""
+    try:
+        if key.endswith(".sql.gz"):
+            tail = b""
+            with gzip.open(path, "rb") as f:
+                while True:
+                    chunk = f.read(1 << 20)
+                    if not chunk: break
+                    tail = (tail + chunk)[-4096:]
+            if PG_TRAILER not in tail:
+                return False, "dump has no pg_dumpall completion trailer"
+            return True, "dump complete"
+        n = 0
+        with tarfile.open(path, "r:gz") as t:
+            for m in t:
+                n += 1
+                if m.isfile():
+                    fo = t.extractfile(m)
+                    while fo and fo.read(1 << 20):
+                        pass
+        return True, f"{n} entries"
+    except Exception as e:
+        return False, f"{type(e).__name__}: {e}"
+
+
+def cmd_verify(s3, bucket, args):
+    man = latest_manifest(s3, bucket, args.host)
+    names = args.volume or sorted(man["volumes"])
+    cap = int(args.max_gb * (1 << 30)) if args.max_gb else 0
+    print(f"Verifying {len(names)} entr(ies) of host '{args.host}' from manifest {man.get('ts')}:")
+    bad, skipped = [], 0
+    for v in names:
+        ent = man["volumes"].get(v)
+        if not ent:
+            print(f"  FAIL {v}: not in latest manifest"); bad.append(v); continue
+        key = ent.get("daily") or ent.get("weekly")
+        try:
+            size = s3.head_object(Bucket=bucket, Key=key)["ContentLength"]
+        except Exception as e:
+            print(f"  FAIL {v}: {key} missing in bucket ({type(e).__name__})"); bad.append(v); continue
+        if cap and size > cap:
+            print(f"  SKIP {v}: {human(size)} above --max-gb"); skipped += 1; continue
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = os.path.join(tmp, "f")
+            try:
+                download(s3, bucket, key, dest)
+            except Exception as e:
+                print(f"  FAIL {v}: download {type(e).__name__}: {e}"); bad.append(v); continue
+            ok, why = check_file(dest, key)
+        print(f"  {'OK  ' if ok else 'FAIL'} {v}  {human(size)}  {why}")
+        if not ok: bad.append(v)
+    print(f"\n{len(names) - len(bad) - skipped} ok, {len(bad)} failed, {skipped} skipped.")
+    if bad:
+        sys.exit(1)
+
+
 def cmd_get(s3, bucket, args):
     key = resolve_key(s3, bucket, args.host, args.volume[0], args.when)
     download(s3, bucket, key, args.dest)
@@ -184,6 +266,11 @@ def main():
     p = sub.add_parser("get"); p.add_argument("--host", required=True)
     p.add_argument("--volume", nargs=1, required=True); p.add_argument("--dest", required=True)
     p.add_argument("--when", default="latest"); p.set_defaults(fn=cmd_get)
+    p = sub.add_parser("verify"); p.add_argument("--host", required=True)
+    p.add_argument("--volume", nargs="*")
+    p.add_argument("--max-gb", type=float, default=0,
+                   help="skip copies larger than this (0 = check everything)")
+    p.set_defaults(fn=cmd_verify)
 
     args = ap.parse_args()
     b2 = load_b2(args.config)

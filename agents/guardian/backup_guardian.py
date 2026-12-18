@@ -659,10 +659,83 @@ def run_backup(cfg: dict) -> int:
     # local_keep 0 = "only in B2": never drop a set that did not fully land there.
     cleanup_local(cfg, only_b2_ok=int(cfg["local_keep"]) == 0)
     report = format_report(cfg, info, s3 is not None)
-    wait_quiet_hours(cfg)
-    send_whatsapp(cfg, report)
+    good = report_good(info)
+    write_status(cfg, s3, info, good)
+    if good and success_goes_to_digest(cfg):
+        # Robson, 18/12: success is ONE line in the 07:00 digest (`digest-line`), not its own
+        # WhatsApp. Failure/partial still goes out right away, below.
+        log("success kept for the 07:00 digest (whatsapp.success_mode=digest); no WhatsApp sent")
+    else:
+        wait_quiet_hours(cfg)
+        send_whatsapp(cfg, report)
     log(f"=== DONE {status} {ok_count}/{len(items)} vols, B2 {b2_ok}/{ok_count}, {info['total_size']} in {info['duration']} ===")
     return 0 if status == "success" else 1
+
+
+def success_goes_to_digest(cfg: dict) -> bool:
+    return (cfg.get("whatsapp") or {}).get("success_mode") == "digest"
+
+
+STATUS_LOCAL = os.environ.get("GUARDIAN_STATUS", "/var/lib/guardian/status.json")
+STATUS_STALE_HOURS = 30
+
+
+def status_record(cfg: dict, info: dict, good: bool) -> dict:
+    ok = sum(1 for r in info["items"].values() if r["status"] == "OK")
+    return {"host": cfg["host_label"], "ts": info["timestamp"], "epoch": int(time.time()),
+            "good": bool(good), "status": info["status"], "ok": ok, "total": len(info["items"]),
+            "size": info["total_size"], "duration": info["duration"]}
+
+
+def write_status(cfg: dict, s3, info: dict, good: bool) -> None:
+    """Last-run record: local file + B2 `guardian/<host>/STATUS.json` (the digest reads every host's)."""
+    rec = status_record(cfg, info, good)
+    body = json.dumps(rec, indent=2).encode()
+    try:
+        os.makedirs(os.path.dirname(STATUS_LOCAL), exist_ok=True)
+        with open(STATUS_LOCAL, "wb") as f:
+            f.write(body)
+    except Exception as e:
+        log(f"status file FAIL (ignored): {e}")
+    if s3:
+        try:
+            s3.put_object(Bucket=cfg["b2"]["bucket"], Key=f"guardian/{cfg['host_label']}/STATUS.json",
+                          Body=body, ContentType="application/json")
+        except Exception as e:
+            log(f"status upload FAIL (ignored): {e}")
+
+
+def digest_line(records: list[dict], now_epoch: float | None = None) -> str:
+    """The single line the 07:00 digest shows. Empty when there is no record at all."""
+    if not records:
+        return ""
+    now_epoch = time.time() if now_epoch is None else now_epoch
+    parts, bad = [], False
+    for r in sorted(records, key=lambda x: x.get("host", "")):
+        age_h = (now_epoch - r.get("epoch", 0)) / 3600
+        if age_h > STATUS_STALE_HOURS:
+            bad = True
+            parts.append(f"{r['host']} sem backup há {int(age_h)}h")
+        elif not r.get("good"):
+            bad = True
+            parts.append(f"{r['host']} {r.get('ok')}/{r.get('total')} com falha")
+        else:
+            parts.append(f"{r['host']} {r['ok']}/{r['total']} · {r['size']}")
+    return f"🛡️ Backup {'⚠️' if bad else '✅'} " + "; ".join(parts)
+
+
+def fetch_statuses(cfg: dict) -> list[dict]:
+    s3 = b2_client(cfg["b2"])
+    bucket = cfg["b2"]["bucket"]
+    resp = s3.list_objects_v2(Bucket=bucket, Prefix="guardian/", Delimiter="/")
+    out = []
+    for cp in resp.get("CommonPrefixes", []):
+        try:
+            obj = s3.get_object(Bucket=bucket, Key=cp["Prefix"] + "STATUS.json")
+            out.append(json.loads(obj["Body"].read()))
+        except Exception:
+            continue  # host without STATUS.json yet (old script) — not shown
+    return out
 
 
 def cleanup_local(cfg: dict, keep: int | None = None, only_b2_ok: bool = False) -> int:
@@ -692,6 +765,13 @@ def cleanup_local(cfg: dict, keep: int | None = None, only_b2_ok: bool = False) 
     return removed
 
 
+def report_good(info: dict) -> bool:
+    items = info["items"]
+    bad = [n for n, r in items.items()
+           if r["status"] != "OK" or r["b2"] in ("B2-FAIL", "daily+weekly-FAIL")]
+    return info["status"] == "success" and not bad
+
+
 def format_report(cfg: dict, info: dict, b2_on: bool) -> str:
     """One line when everything worked; the volume list only names what failed.
 
@@ -701,7 +781,7 @@ def format_report(cfg: dict, info: dict, b2_on: bool) -> str:
     ok = sum(1 for r in items.values() if r["status"] == "OK")
     cloud_bad = [n for n, r in items.items() if r["b2"] in ("B2-FAIL", "daily+weekly-FAIL")]
     failed = [n for n, r in items.items() if r["status"] != "OK"]
-    good = info["status"] == "success" and not cloud_bad and not failed
+    good = report_good(info)
     cloud = ("nuvem ok" if not cloud_bad else f"nuvem falhou em {len(cloud_bad)}") if b2_on else "nuvem DESLIGADA"
     week = " · cópia semanal ok" if info["weekly"] and not cloud_bad else ""
     msg = (f"🛡️ Backup {cfg['host_label']} {'✅' if good else '⚠️'} "
@@ -775,6 +855,12 @@ def main():
     arg = sys.argv[1] if len(sys.argv) > 1 else "run"
     if arg == "test":
         sys.exit(0 if send_whatsapp(cfg, "🧪 Guardian backup — teste OK") else 1)
+    if arg == "digest-line":   # for digest.py: one line, empty on any problem (never raises)
+        try:
+            print(digest_line(fetch_statuses(cfg)))
+        except Exception as e:
+            log(f"digest-line FAIL: {e}")
+        return
     if arg == "list":  cmd_list(cfg);  return
     if arg == "check": cmd_check(cfg); return
     if arg == "stats": cmd_stats(cfg); return

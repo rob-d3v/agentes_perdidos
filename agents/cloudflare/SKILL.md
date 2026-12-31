@@ -56,7 +56,7 @@ For **wrangler**, export `CLOUDFLARE_API_TOKEN=$TOKEN_API_CLOUDFRARE` and
 
 - **Account:** "<your-cloudflare-account>" (id in `CLOUDFLARE_ACCOUNT_ID`). Token status **active**.
 - **Zones (DNS):** **NONE.** No domains are managed as Cloudflare zones on this account. So
-  `aniamodels.shop`, `housestudio.online`, `obra.vision` are **NOT** Cloudflare-DNS here — their DNS
+  `avatar.diatech.solutions`, `housestudio.online`, `obra.vision` are **NOT** Cloudflare-DNS here — their DNS
   lives elsewhere (registrar/other provider); Cloudflare is used for **R2 object storage only**.
   ⇒ DNS-record and cache-purge tasks have **no zone to act on** here today. If the owner later adds a
   domain to Cloudflare, `cf.py inventory` will show a zone id and the DNS/purge rows below light up.
@@ -75,18 +75,19 @@ For **wrangler**, export `CLOUDFLARE_API_TOKEN=$TOKEN_API_CLOUDFRARE` and
 ### `ania-avatares` CORS — the exact live ruleset (PRESERVE BOTH when editing)
 ```json
 { "rules": [
-  { "allowed": { "origins": ["https://obra.vision","https://aniamodels.shop","https://*.aniamodels.shop","https://housestudio.online","https://*.housestudio.online","http://localhost:5173","http://localhost:3000"],
+  { "allowed": { "origins": ["https://obra.vision","https://avatar.diatech.solutions","https://housestudio.online","https://*.housestudio.online","http://localhost:5173","http://localhost:3000"],
                  "methods": ["GET","HEAD"], "headers": ["*"] },
     "exposeHeaders": ["Content-Length","Content-Type","Accept-Ranges","Content-Range"],
     "maxAgeSeconds": 86400 },
-  { "allowed": { "origins": ["https://aniamodels.shop","https://*.aniamodels.shop","http://localhost:5173"],
+  { "allowed": { "origins": ["https://avatar.diatech.solutions","http://localhost:5173"],
                  "methods": ["PUT"], "headers": ["*"] },
     "exposeHeaders": ["ETag"], "maxAgeSeconds": 3600 }
 ] }
 ```
 Rule 1 = **streaming/read** (range requests → the `Content-Range`/`Accept-Ranges` exposeHeaders) used
-by the obra.vision / aniamodels / housestudio players. Rule 2 = **direct browser upload** (presigned
-PUT from the aniamodels uploader; ETag exposed for multipart). Losing either breaks a live feature.
+by the obra.vision / Ania / housestudio players. Rule 2 = **direct browser upload** (presigned
+PUT from the Ania uploader; ETag exposed for multipart). Losing either breaks a live feature.
+The old Ania domain (retired 2027-01-08) may still be listed in the live bucket: GET the CORS before any PUT.
 
 ## The hands: `cf.py` (read-safe; run with `uv`)
 ```bash
@@ -127,7 +128,7 @@ Set once per shell for raw calls:
 | **DNS: update / delete** | `PUT`/`PATCH`/`DELETE $API/zones/<zone_id>/dns_records/<record_id>` |
 | **Cache purge (all)** | `POST $API/zones/<zone_id>/purge_cache` body `{"purge_everything":true}` |
 | **Cache purge (files/hosts/prefixes/tags)** | same endpoint, body `{"files":[…]}` / `{"hosts":[…]}` / `{"prefixes":[…]}` / `{"tags":[…]}` |
-| **Create Turnstile widget** | `POST $API/accounts/$ACC/challenges/widgets` body `{"name":"aniamodels-login","domains":["aniamodels.shop","localhost"],"mode":"managed"}` → returns `sitekey` (public) + `secret` (backend-only — write to the TARGET project's `.env`, never here). Verify tokens at `POST https://challenges.cloudflare.com/turnstile/v0/siteverify` `{secret,response,remoteip?}`. (Handoff: the `captcha` agent owns the code/gate; this agent can mint the widget.) |
+| **Create Turnstile widget** | `POST $API/accounts/$ACC/challenges/widgets` body `{"name":"avatar-login","domains":["avatar.diatech.solutions","localhost"],"mode":"managed"}` → returns `sitekey` (public) + `secret` (backend-only — write to the TARGET project's `.env`, never here). Verify tokens at `POST https://challenges.cloudflare.com/turnstile/v0/siteverify` `{secret,response,remoteip?}`. (Handoff: the `captcha` agent owns the code/gate; this agent can mint the widget.) |
 | **List Turnstile widgets** | `GET $API/accounts/$ACC/challenges/widgets` (or `cf.py turnstile-list`) — sitekeys are public |
 | **Email routing: enable** | `POST $API/zones/<zone_id>/email/routing/enable` (zone must be on CF) |
 | **Email routing: destination addr** | `POST $API/accounts/$ACC/email/routing/addresses` body `{"email":"me@gmail.com"}` → recipient must click a Cloudflare verify email before it can receive |
@@ -230,5 +231,5 @@ print(call("GET", f"/accounts/{A}/r2/buckets"))  # never prints T; only results
 > Read `…/agentes_perdidos/agents/cloudflare/SKILL.md`. <task>, e.g.: "add `http://localhost:5173`
 > as an allowed PUT origin on `ania-avatares` CORS without dropping the streaming rule", or "give
 > `obra-vision-storage` a browser read CORS rule", or "presign a PUT for key `exports/x.ania` on
-> `ania-avatares`", or "create a Turnstile managed widget for aniamodels.shop + localhost".
+> `ania-avatares`", or "create a Turnstile managed widget for avatar.diatech.solutions + localhost".
 > Use `uv run agents/cloudflare/cf.py …`; GET CORS before any PUT; never print secrets.

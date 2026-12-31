@@ -83,7 +83,7 @@
         "Prefer the API CLIs over clicking: Coolify → `coolify-vps/coolify.sh env-set <uuid> KEY value` then `coolify.sh restart <uuid>` (restart, not deploy — Vite rebuilds can OOM). Dokploy → `oracle-vps` dokploy-ops skill / saveEnvironment + redeploy.",
         "Upsert the harvested OAuth + reCAPTCHA vars (backend secrets server-side; public client ids/site keys can be frontend build vars). Flip the *_ENABLED flags on.",
         "Coolify injects env at container create + Spring reads @Value at boot → a restart is REQUIRED to apply.",
-        "Confirm DNS first (dig +short <host>) — aniamodels.shop is split across Dokploy and Coolify. After redeploy, hit the health endpoint + GET /auth/config to confirm the flags/keys took."
+        "Confirm DNS first (dig +short <host>) — Ania hosts are split across two servers (avatar.diatech.solutions and mcp-avatar.diatech.solutions resolve to different IPs). After redeploy, hit the health endpoint + GET /auth/config to confirm the flags/keys took."
       ],
       "harvest": [],
       "gotcha": "Coolify env change needs a restart to apply. Frontend public vars are baked at BUILD time — a Vite app needs a redeploy/rebuild (not just restart) to pick up a new VITE_ value."
